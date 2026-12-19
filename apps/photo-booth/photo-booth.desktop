@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Photo Booth
+Comment=Take photos, 4-photo bursts, and videos with effects
+Exec=__HOME__/.local/bin/photo-booth
+Icon=__HOME__/.local/share/icons/WhiteSur/apps/scalable/booth.svg
+Terminal=false
+Type=Application
+Categories=AudioVideo;Video;Recorder;
+StartupNotify=true
+StartupWMClass=io.github.maahir.PhotoBooth

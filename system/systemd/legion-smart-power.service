@@ -1,0 +1,12 @@
+[Unit]
+Description=Legion Smart Thermal & Workload Power Mode Daemon
+After=systemd-modules-load.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/legion-smart-powerd
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

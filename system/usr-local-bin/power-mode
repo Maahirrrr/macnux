@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+MODE_FILE="/etc/legion-power-mode"
+
+apply_profile() {
+    local profile="$1" gov="$2" epp="$3"
+    if [[ -w /sys/firmware/acpi/platform_profile ]]; then
+        echo "$profile" > /sys/firmware/acpi/platform_profile 2>/dev/null || true
+    fi
+    for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
+        [[ -w "$g" ]] && echo "$gov" > "$g" 2>/dev/null || true
+    done
+    for e in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do
+        [[ -w "$e" ]] && echo "$epp" > "$e" 2>/dev/null || true
+    done
+}
+
+show_status() {
+    local cfg="auto"
+    [[ -f "$MODE_FILE" ]] && cfg=$(cat "$MODE_FILE")
+    local prof=$(cat /sys/firmware/acpi/platform_profile 2>/dev/null || echo "unknown")
+    local gov=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo "unknown")
+    local epp=$(cat /sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference 2>/dev/null || echo "unknown")
+    local pkg_mc=$(cat /sys/class/thermal/thermal_zone9/temp 2>/dev/null || echo "0")
+    local pkg_c=$((pkg_mc / 1000))
+    local load1=$(awk "{print \$1}" /proc/loadavg)
+    local ac=$(cat /sys/class/power_supply/AC*/online /sys/class/power_supply/ADP*/online 2>/dev/null | head -n 1); ac=${ac:-?}
+    echo "Mode Config : $cfg"
+    echo "Active Prof : $prof (governor=$gov, epp=$epp)"
+    echo "CPU Temp    : ${pkg_c}°C (1m load=$load1, AC=$ac)"
+}
+
+CMD="${1:-status}"
+
+if [[ "$CMD" == "status" ]]; then
+    show_status
+    exit 0
+fi
+
+if [[ $EUID -ne 0 ]]; then
+    exec pkexec "$0" "$CMD"
+fi
+
+case "$CMD" in
+    quiet|low-power)
+        echo "quiet" > "$MODE_FILE"
+        apply_profile "low-power" "powersave" "power"
+        echo "Switched to QUIET mode (low-power)."
+        ;;
+    balanced)
+        echo "balanced" > "$MODE_FILE"
+        apply_profile "balanced" "powersave" "balance_performance"
+        echo "Switched to BALANCED mode."
+        ;;
+    extreme|max|performance)
+        echo "extreme" > "$MODE_FILE"
+        apply_profile "max-power" "performance" "performance"
+        echo "Switched to EXTREME mode (max-power)."
+        ;;
+    auto|smart)
+        echo "auto" > "$MODE_FILE"
+        systemctl restart legion-smart-power.service
+        echo "Switched to AUTO smart thermal/resource mode."
+        ;;
+    *)
+        echo "Usage: power-mode {quiet|balanced|extreme|auto|status}"
+        exit 1
+        ;;
+esac

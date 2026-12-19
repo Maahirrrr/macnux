@@ -1,0 +1,159 @@
+/* Clean dark obsidian SSD titlebar (Spotify & XWayland apps) without grey strip/border */
+.ssd headerbar.titlebar,
+.ssd headerbar.titlebar:backdrop,
+headerbar.default-decoration,
+headerbar.default-decoration:backdrop,
+.default-decoration.titlebar,
+.default-decoration.titlebar:backdrop {
+    background-color: #0a0a0d;
+    background-image: none;
+    border: none;
+    border-bottom: none;
+    box-shadow: none;
+    min-height: 28px;
+    padding: 0 8px;
+}
+
+/* Dark obsidian macOS-style CSD headerbar & rounded corners for GTK3 apps (Cheese, etc.) */
+window.csd,
+window.csd decoration {
+    border-radius: 20px;
+    background-color: #0d0f14;
+    color: #ffffff;
+}
+
+window.csd > headerbar.titlebar,
+window.csd > headerbar.titlebar:backdrop {
+    background-color: #0d0f14;
+    background-image: none;
+    color: #ffffff;
+    border-bottom: none;
+    box-shadow: none;
+    border-top-left-radius: 20px;
+    border-top-right-radius: 20px;
+}
+
+window.csd > headerbar.titlebar .title,
+window.csd > headerbar.titlebar label {
+    color: #ffffff;
+    font-weight: 600;
+}
+
+window.csd > headerbar.titlebar button:not(.titlebutton) {
+    background-color: rgba(255, 255, 255, 0.08);
+    background-image: none;
+    color: #ffffff;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 9999px;
+    box-shadow: none;
+}
+
+window.csd > headerbar.titlebar button:not(.titlebutton):hover {
+    background-color: rgba(255, 255, 255, 0.16);
+}
+
+/* macOS traffic-light window controls for GTK3 apps */
+headerbar button.titlebutton {
+    min-width: 12px;
+    min-height: 12px;
+    padding: 0;
+    margin: 0 3px;
+    border-radius: 9999px;
+    color: transparent;
+    border: none;
+    box-shadow: inset 0 -1px 0 0 rgba(255, 255, 255, 0.2), inset 0 1px 0 0 rgba(255, 255, 255, 0.3);
+}
+
+headerbar button.titlebutton image {
+    color: transparent;
+    -gtk-icon-style: symbolic;
+}
+
+headerbar button.titlebutton.close {
+    background-color: #fd5f51;
+}
+headerbar button.titlebutton.close:hover {
+    background-color: rgba(253, 95, 81, 0.85);
+}
+
+headerbar button.titlebutton.maximize {
+    background-color: #fdbe04;
+}
+headerbar button.titlebutton.maximize:hover {
+    background-color: rgba(253, 190, 4, 0.85);
+}
+
+headerbar button.titlebutton.minimize {
+    background-color: #38c76a;
+}
+headerbar button.titlebutton.minimize:hover {
+    background-color: rgba(56, 199, 106, 0.85);
+}
+
+/* Dark obsidian styling for Cheese filmstrip & subtle arrow nav */
+window.csd iconview,
+window.csd iconview.view,
+window.csd scrolledwindow,
+window.csd viewport,
+window.csd .view {
+    background-color: #0d0f14;
+    background-image: none;
+    color: #ffffff;
+    border-color: rgba(255, 255, 255, 0.08);
+}
+
+window.csd button:not(.titlebutton) {
+    background-color: transparent;
+    background-image: none;
+    color: rgba(255, 255, 255, 0.78);
+    border: none;
+    box-shadow: none;
+}
+
+window.csd button:not(.titlebutton):hover {
+    background-color: rgba(255, 255, 255, 0.10);
+    color: #ffffff;
+}
+
+/* Cheese Photo Booth bottom control segments (Photo|Video|Burst & < Effects >) */
+window.csd grid > box.linked > button {
+    background-color: rgba(255, 255, 255, 0.08);
+    background-image: none;
+    color: rgba(255, 255, 255, 0.85);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    min-height: 26px;
+    padding: 2px 10px;
+}
+
+window.csd grid > box.linked > button:hover {
+    background-color: rgba(255, 255, 255, 0.14);
+    color: #ffffff;
+}
+
+window.csd grid > box.linked > button:checked,
+window.csd grid > box.linked > button:active {
+    background-color: rgba(255, 255, 255, 0.24);
+    color: #ffffff;
+}
+
+/* Photo Booth iconic circular red shutter button inside Cheese GtkSizeGroup */
+window.csd grid > button.image-button {
+    background-color: #e8483c;
+    background-image: none;
+    color: #ffffff;
+    border: 2px solid rgba(255, 255, 255, 0.30);
+    border-radius: 9999px;
+    min-width: 44px;
+    min-height: 44px;
+    padding: 0px;
+    margin: 2px 44px;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+}
+
+window.csd grid > button.image-button:hover {
+    background-color: #ff564a;
+}
+
+window.csd grid > button.image-button:active {
+    background-color: #c93429;
+}

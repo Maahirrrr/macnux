@@ -1,0 +1,217 @@
+#!/usr/bin/env python3
+"""
+Watches the Lenovo Legion hardware camera privacy shutter (UVC V4L2_CID_PRIVACY)
+via V4L2 control events (POLLPRI instant wakeup + 50 ms fallback) and emits a
+session D-Bus signal whenever the physical shutter switch is toggled.
+
+Also tracks via Linux inotify whether any *other* process has /dev/video* open so
+Isle's green camera privacy dot does not trigger falsely from this watcher's own fd.
+"""
+import ctypes
+import fcntl
+import glob
+import os
+import select
+import struct
+import time
+
+import gi
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio, GLib
+
+V4L2_CID_PRIVACY = 0x009A0910
+V4L2_EVENT_CTRL = 3
+V4L2_EVENT_SUB_FL_SEND_INITIAL = 1
+VIDIOC_G_CTRL = 0xC008561B
+VIDIOC_SUBSCRIBE_EVENT = 0x4020565A
+VIDIOC_DQEVENT = 0x80885659
+
+DEV_PATH = "/dev/video0"
+DBUS_PATH = "/io/github/zickrian/isle/CameraShutter"
+DBUS_IFACE = "io.github.zickrian.isle.CameraShutter"
+POLL_INTERVAL_S = 0.05
+
+IN_OPEN = 0x00000020
+IN_CLOSE_WRITE = 0x00000008
+IN_CLOSE_NOWRITE = 0x00000010
+IN_NONBLOCK = getattr(os, "O_NONBLOCK", 0o4000)
+IN_CLOEXEC = getattr(os, "O_CLOEXEC", 0o2000000)
+
+RUNTIME_DIR = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+IN_USE_FILE = os.path.join(RUNTIME_DIR, "legion-camera-in-use")
+
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+
+
+class v4l2_control(ctypes.Structure):
+    _fields_ = [("id", ctypes.c_uint32), ("value", ctypes.c_int32)]
+
+
+def read_privacy(fd):
+    c = v4l2_control(V4L2_CID_PRIVACY, 0)
+    fcntl.ioctl(fd, VIDIOC_G_CTRL, c)
+    return c.value  # 0 = shutter open, 1 = privacy closed
+
+
+def subscribe_privacy_event(fd):
+    sub = struct.pack("IIIIIIII", V4L2_EVENT_CTRL, V4L2_CID_PRIVACY, V4L2_EVENT_SUB_FL_SEND_INITIAL, 0, 0, 0, 0, 0)
+    fcntl.ioctl(fd, VIDIOC_SUBSCRIBE_EVENT, sub)
+
+
+def drain_events(fd):
+    buf = bytearray(136)
+    while True:
+        try:
+            fcntl.ioctl(fd, VIDIOC_DQEVENT, buf)
+        except OSError:
+            break
+
+
+def check_other_camera_users():
+    self_pid = str(os.getpid())
+    for fd_path in glob.glob("/proc/[0-9]*/fd/*"):
+        parts = fd_path.split("/")
+        if len(parts) < 5 or parts[2] == self_pid:
+            continue
+        try:
+            target = os.readlink(fd_path)
+            if target.startswith("/dev/video"):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def write_in_use_file(in_use):
+    try:
+        tmp = f"{IN_USE_FILE}.tmp"
+        with open(tmp, "w", encoding="ascii") as f:
+            f.write("1\n" if in_use else "0\n")
+        os.replace(tmp, IN_USE_FILE)
+    except OSError:
+        pass
+
+
+def connect_session_bus():
+    addr = os.environ.get("DBUS_SESSION_BUS_ADDRESS")
+    if not addr:
+        addr = Gio.dbus_address_get_for_bus_sync(Gio.BusType.SESSION, None)
+    return Gio.DBusConnection.new_for_address_sync(
+        addr,
+        Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
+        None,
+        None,
+    )
+
+
+def emit_signal(bus_ref, member, value):
+    for attempt in range(2):
+        try:
+            if bus_ref[0] is None or bus_ref[0].is_closed():
+                bus_ref[0] = connect_session_bus()
+            bus_ref[0].emit_signal(
+                None,
+                DBUS_PATH,
+                DBUS_IFACE,
+                member,
+                GLib.Variant("(b)", (value,)),
+            )
+            bus_ref[0].flush_sync(None)
+            return
+        except GLib.GError:
+            bus_ref[0] = None
+            if attempt == 1:
+                raise
+
+
+def setup_inotify():
+    ifd = libc.inotify_init1(IN_NONBLOCK | IN_CLOEXEC)
+    if ifd < 0:
+        return None
+    mask = IN_OPEN | IN_CLOSE_WRITE | IN_CLOSE_NOWRITE
+    for path in sorted(glob.glob("/dev/video*")):
+        libc.inotify_add_watch(ifd, path.encode("utf-8"), mask)
+    return ifd
+
+
+def main():
+    bus_ref = [None]
+    try:
+        bus_ref[0] = connect_session_bus()
+    except GLib.GError:
+        pass
+    last_open = None
+    last_in_use = check_other_camera_users()
+    write_in_use_file(last_in_use)
+    try:
+        emit_signal(bus_ref, "InUseChanged", last_in_use)
+    except GLib.GError:
+        pass
+
+    while True:
+        if not os.path.exists(DEV_PATH):
+            time.sleep(0.5)
+            continue
+        fd = None
+        ifd = None
+        try:
+            fd = os.open(DEV_PATH, os.O_RDONLY | os.O_NONBLOCK)
+            ifd = setup_inotify()
+            subscribed = False
+            try:
+                subscribe_privacy_event(fd)
+                drain_events(fd)
+                subscribed = True
+            except OSError:
+                pass
+
+            if last_open is None:
+                last_open = (read_privacy(fd) == 0)
+
+            rfds = [ifd] if ifd is not None else []
+            # When POLLPRI (V4L2_EVENT_CTRL) and inotify are active, the kernel wakes select()
+            # immediately on shutter toggle or camera open/close; keep fallback poll gentle.
+            wait_s = 1.0 if subscribed else POLL_INTERVAL_S
+            while True:
+                if subscribed or rfds:
+                    r, _, exc = select.select(rfds, [], [fd] if subscribed else [], wait_s)
+                    if exc:
+                        drain_events(fd)
+                    if r and ifd is not None:
+                        try:
+                            while os.read(ifd, 4096):
+                                pass
+                        except BlockingIOError:
+                            pass
+                        in_use = check_other_camera_users()
+                        if in_use != last_in_use:
+                            last_in_use = in_use
+                            write_in_use_file(in_use)
+                            emit_signal(bus_ref, "InUseChanged", in_use)
+                else:
+                    time.sleep(POLL_INTERVAL_S)
+
+                priv = read_privacy(fd)
+                is_open = (priv == 0)
+                if is_open != last_open:
+                    last_open = is_open
+                    print(f"Camera shutter changed -> open={is_open}", flush=True)
+                    emit_signal(bus_ref, "Changed", is_open)
+        except (OSError, GLib.GError) as e:
+            print(f"Watcher recover after error: {e}", flush=True)
+            time.sleep(0.4)
+        finally:
+            if ifd is not None:
+                try:
+                    os.close(ifd)
+                except OSError:
+                    pass
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+
+if __name__ == "__main__":
+    main()

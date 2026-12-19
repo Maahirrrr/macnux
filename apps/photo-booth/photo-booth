@@ -1,0 +1,1268 @@
+#!/usr/bin/env python3
+import os
+import sys
+import time
+import glob
+import threading
+import subprocess
+from datetime import datetime
+
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+gi.require_version("Gst", "1.0")
+from gi.repository import Gtk, Adw, Gdk, GLib, Gio, Gst, GdkPixbuf
+from PIL import Image
+import numpy as np
+
+Gst.init(None)
+
+SAVE_DIR = os.path.expanduser("~/Pictures/Photo Booth")
+os.makedirs(SAVE_DIR, exist_ok=True)
+
+# Authentic macOS Photo Booth 2-page 3x3 grid (Normal sits in center [1,1] on each page)
+EFFECT_PAGES = [
+    [
+        ("sepia", "Sepia"),
+        ("bw", "Black & White"),
+        ("plastic", "Plastic Camera"),
+        ("comic", "Comic Book"),
+        ("normal", "Normal"),
+        ("pencil", "Colored Pencil"),
+        ("thermal", "Thermal Camera"),
+        ("xray", "X-Ray"),
+        ("popart", "Pop Art"),
+    ],
+    [
+        ("bulge", "Bulge"),
+        ("dent", "Dent"),
+        ("twirl", "Twirl"),
+        ("squeeze", "Squeeze"),
+        ("normal", "Normal"),
+        ("mirror", "Mirror"),
+        ("tunnel", "Light Tunnel"),
+        ("stretch", "Stretch"),
+        ("kaleidoscope", "Kaleidoscope"),
+    ],
+]
+
+
+class FilterEngine:
+    """Fast vectorized NumPy HD filter, tone-clarity LUT & geometric warp engine."""
+
+    def __init__(self):
+        self._warp_cache = {}
+        self._vig_cache = {}
+        self._thermal_lut = self._build_thermal_lut()
+        # Subtle MacBook FaceTime-style tone LUT (richer blacks, crisp midtones, smooth highlights)
+        x = np.arange(256, dtype=np.float32) / 255.0
+        # Gentle S-curve + slight gamma lift for clean indoor clarity
+        y = np.power(x, 0.94)
+        y = y - 0.035 * np.sin(2.0 * np.pi * y)
+        self._clarity_lut = np.clip(np.round(y * 255.0), 0, 255).astype(np.uint8)
+
+    @staticmethod
+    def _build_thermal_lut():
+        stops = np.array([
+            [0, 10, 80],
+            [0, 110, 220],
+            [0, 225, 175],
+            [180, 240, 30],
+            [255, 60, 10],
+            [255, 250, 220],
+        ], dtype=np.float32)
+        x_stops = np.linspace(0, 255, len(stops))
+        x = np.arange(256, dtype=np.float32)
+        lut = np.stack([np.interp(x, x_stops, stops[:, c]) for c in range(3)], axis=1)
+        return np.clip(lut, 0, 255).astype(np.uint8)
+
+    def _get_vignette(self, h, w):
+        key = (h, w)
+        if key not in self._vig_cache:
+            yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+            nx = (xx - w / 2.0) / (w / 2.0)
+            ny = (yy - h / 2.0) / (h / 2.0)
+            r2 = nx * nx + ny * ny
+            vig = np.clip(1.18 - 0.55 * r2, 0.25, 1.0)[..., None]
+            self._vig_cache[key] = vig
+        return self._vig_cache[key]
+
+    def _get_warp(self, eid, h, w):
+        key = (eid, h, w)
+        if key in self._warp_cache:
+            return self._warp_cache[key]
+
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        cx, cy = w / 2.0, h / 2.0
+        dx, dy = xx - cx, yy - cy
+        r = np.sqrt(dx * dx + dy * dy)
+        max_r = min(cx, cy) * 0.95
+        rn = np.clip(r / max(max_r, 1.0), 0.0, 1.0)
+        inside = r < max_r
+        ang = np.arctan2(dy, dx)
+
+        if eid == "bulge":
+            r_src = np.where(inside, max_r * (rn ** 1.75), r)
+            sx = cx + r_src * np.cos(ang)
+            sy = cy + r_src * np.sin(ang)
+        elif eid == "dent":
+            r_src = np.where(inside, max_r * (rn ** 0.48), r)
+            sx = cx + r_src * np.cos(ang)
+            sy = cy + r_src * np.sin(ang)
+        elif eid == "twirl":
+            twist = np.where(inside, 2.8 * ((1.0 - rn) ** 1.6), 0.0)
+            sx = cx + r * np.cos(ang + twist)
+            sy = cy + r * np.sin(ang + twist)
+        elif eid == "squeeze":
+            nx = (xx - cx) / max(cx, 1.0)
+            ny = (yy - cy) / max(cy, 1.0)
+            factor = 1.0 + 0.65 * np.exp(-3.0 * (ny * ny))
+            sx = cx + (nx * factor) * cx
+            sy = yy
+        elif eid == "stretch":
+            ny = (yy - cy) / max(cy, 1.0)
+            factor = np.where(np.abs(ny) < 0.75, 0.55 + 0.45 * (np.abs(ny) / 0.75), 1.0)
+            sx = xx
+            sy = cy + (ny * factor) * cy
+        elif eid == "tunnel":
+            t_r = max_r * 0.52
+            r_src = np.where(r > t_r, t_r, r)
+            sx = cx + r_src * np.cos(ang)
+            sy = cy + r_src * np.sin(ang)
+        elif eid == "mirror":
+            sx = np.where(xx >= cx, w - 1.0 - xx, xx)
+            sy = yy
+        elif eid == "kaleidoscope":
+            sx = np.where(xx >= cx, w - 1.0 - xx, xx)
+            sy = np.where(yy >= cy, h - 1.0 - yy, yy)
+        else:
+            sx, sy = xx, yy
+
+        mx = np.clip(np.round(sx).astype(np.int32), 0, w - 1)
+        my = np.clip(np.round(sy).astype(np.int32), 0, h - 1)
+        self._warp_cache[key] = (my, mx)
+        return my, mx
+
+    def enhance(self, frame):
+        return np.ascontiguousarray(self._clarity_lut[frame])
+
+    def apply(self, frame, eid):
+        frame = self.enhance(frame)
+        if eid == "normal":
+            return frame
+        h, w, _ = frame.shape
+
+        if eid in ("bulge", "dent", "twirl", "squeeze", "stretch", "tunnel", "mirror", "kaleidoscope"):
+            my, mx = self._get_warp(eid, h, w)
+            return np.ascontiguousarray(frame[my, mx])
+
+        if eid == "bw":
+            lum = (0.299 * frame[:, :, 0] + 0.587 * frame[:, :, 1] + 0.114 * frame[:, :, 2])
+            lum = np.clip((lum - 128.0) * 1.18 + 128.0, 0, 255).astype(np.uint8)
+            return np.repeat(lum[:, :, None], 3, axis=2)
+
+        if eid == "sepia":
+            f = frame.astype(np.float32)
+            r = np.clip(0.393 * f[:, :, 0] + 0.769 * f[:, :, 1] + 0.189 * f[:, :, 2], 0, 255)
+            g = np.clip(0.349 * f[:, :, 0] + 0.686 * f[:, :, 1] + 0.168 * f[:, :, 2], 0, 255)
+            b = np.clip(0.272 * f[:, :, 0] + 0.534 * f[:, :, 1] + 0.131 * f[:, :, 2], 0, 255)
+            return np.stack([r, g, b], axis=2).astype(np.uint8)
+
+        if eid == "plastic":
+            f = frame.astype(np.float32)
+            f = (f - 128.0) * 1.32 + 128.0
+            f[:, :, 0] *= 1.06
+            f[:, :, 2] *= 0.92
+            f *= self._get_vignette(h, w)
+            return np.clip(f, 0, 255).astype(np.uint8)
+
+        if eid == "thermal":
+            lum = (0.299 * frame[:, :, 0] + 0.587 * frame[:, :, 1] + 0.114 * frame[:, :, 2]).astype(np.uint8)
+            return np.ascontiguousarray(self._thermal_lut[lum])
+
+        if eid == "xray":
+            lum = 255.0 - (0.299 * frame[:, :, 0] + 0.587 * frame[:, :, 1] + 0.114 * frame[:, :, 2])
+            lum = np.clip((lum - 128.0) * 1.35 + 128.0, 0, 255)
+            r = (lum * 0.55).astype(np.uint8)
+            g = np.clip(lum * 0.88, 0, 255).astype(np.uint8)
+            b = np.clip(lum * 1.08, 0, 255).astype(np.uint8)
+            return np.stack([r, g, b], axis=2)
+
+        if eid == "comic":
+            post = (frame // 48) * 48 + 24
+            lum = (0.299 * frame[:, :, 0] + 0.587 * frame[:, :, 1] + 0.114 * frame[:, :, 2])
+            gx = np.abs(lum[:, 1:] - lum[:, :-1])
+            gy = np.abs(lum[1:, :] - lum[:-1, :])
+            edge = np.zeros((h, w), dtype=bool)
+            edge[:, :-1] |= gx > 18
+            edge[:-1, :] |= gy > 18
+            out = post.astype(np.uint8)
+            out[edge] = 18
+            return out
+
+        if eid == "pencil":
+            lum = (0.299 * frame[:, :, 0] + 0.587 * frame[:, :, 1] + 0.114 * frame[:, :, 2])
+            gx = np.abs(lum[:, 1:] - lum[:, :-1])
+            gy = np.abs(lum[1:, :] - lum[:-1, :])
+            edge = np.zeros((h, w), dtype=np.float32)
+            edge[:, :-1] += gx
+            edge[:-1, :] += gy
+            sketch = np.clip(245.0 - edge * 3.2, 15, 250)
+            out = frame.astype(np.float32) * 0.35 + sketch[:, :, None] * 0.65
+            return np.clip(out, 0, 255).astype(np.uint8)
+
+        if eid == "popart":
+            hw, hh = w // 2, h // 2
+            small = frame[::2, ::2][:hh, :hw].astype(np.float32)
+            lum = (0.299 * small[:, :, 0] + 0.587 * small[:, :, 1] + 0.114 * small[:, :, 2])
+            hi = np.clip((lum - 128.0) * 1.5 + 128.0, 0, 255) / 255.0
+            def tint(c1, c2):
+                return np.clip(
+                    hi[:, :, None] * np.array(c2, dtype=np.float32)
+                    + (1.0 - hi[:, :, None]) * np.array(c1, dtype=np.float32),
+                    0, 255,
+                ).astype(np.uint8)
+            canvas = np.zeros((h, w, 3), dtype=np.uint8)
+            canvas[:hh, :hw] = tint([25, 35, 160], [255, 225, 50])
+            canvas[:hh, hw:hw * 2] = tint([160, 15, 90], [90, 240, 230])
+            canvas[hh:hh * 2, :hw] = tint([20, 110, 60], [255, 110, 190])
+            canvas[hh:hh * 2, hw:hw * 2] = tint([80, 15, 140], [255, 90, 40])
+            return canvas
+
+        return frame
+
+
+CUSTOM_CSS = """
+/* Match Tahoe-Dark + Dark Obsidian Liquid Glass (#0d0f14, 30px corners, specular rim) */
+window.photo-booth-window {
+    background-color: rgba(13, 15, 20, 0.90);
+    padding: 0px;
+    border-radius: 30px;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16),
+                inset 0 -1px 0 rgba(255, 255, 255, 0.05);
+}
+
+window.photo-booth-window.maximized,
+window.photo-booth-window.fullscreen {
+    border-radius: 0px;
+    box-shadow: none;
+}
+
+.pb-headerbar {
+    background-color: rgba(13, 15, 20, 0.84);
+    background-image: linear-gradient(to bottom, rgba(255, 255, 255, 0.06), rgba(255, 255, 255, 0.01));
+    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+    border-radius: 30px 30px 0px 0px;
+    min-height: 36px;
+    padding: 0px 12px;
+}
+
+window.photo-booth-window.maximized .pb-headerbar,
+window.photo-booth-window.fullscreen .pb-headerbar {
+    border-radius: 0px;
+}
+
+.pb-headerbar label.title,
+.pb-headerbar > windowhandle > box > box > label {
+    font-size: 13px;
+    font-weight: 700;
+    color: rgba(255, 255, 255, 0.92);
+}
+
+.pb-stage,
+.pb-stage picture,
+.pb-stage stack {
+    background-color: #090b10;
+    border-radius: 0px;
+}
+
+.pb-effects-stage {
+    background-color: rgba(13, 15, 20, 0.86);
+    padding: 12px 14px 8px 14px;
+    border-radius: 0px;
+}
+
+button.pb-fx-card {
+    padding: 0px;
+    margin: 0px;
+    border-radius: 10px;
+    border: 1.5px solid rgba(255, 255, 255, 0.14);
+    background-color: rgba(18, 21, 28, 0.85);
+    box-shadow: 0 3px 10px rgba(0, 0, 0, 0.38);
+    transition: border-color 140ms ease, transform 120ms ease;
+}
+
+button.pb-fx-card:hover {
+    border-color: rgba(255, 255, 255, 0.60);
+}
+
+button.pb-fx-card.active {
+    border-color: #ff453a;
+    border-width: 2px;
+}
+
+.pb-fx-card picture {
+    border-radius: 8px;
+}
+
+.pb-fx-label {
+    background-color: rgba(10, 12, 16, 0.74);
+    color: rgba(255, 255, 255, 0.96);
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3px 10px;
+    margin-bottom: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 9999px;
+}
+
+.pb-pager-row {
+    margin-top: 2px;
+}
+
+button.pb-pager-btn {
+    background-color: rgba(255, 255, 255, 0.08);
+    color: rgba(255, 255, 255, 0.88);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 9999px;
+    min-width: 24px;
+    min-height: 24px;
+    padding: 0px;
+}
+
+button.pb-pager-btn:hover {
+    background-color: rgba(255, 255, 255, 0.18);
+}
+
+button.pb-pager-dot {
+    background-color: rgba(255, 255, 255, 0.25);
+    border: none;
+    border-radius: 9999px;
+    min-width: 7px;
+    min-height: 7px;
+    padding: 0px;
+    margin: 0px 3px;
+}
+
+button.pb-pager-dot.active {
+    background-color: #ffffff;
+}
+
+.pb-countdown {
+    font-size: 72px;
+    font-weight: 700;
+    color: rgba(255, 255, 255, 0.96);
+    text-shadow: 0 4px 26px rgba(0, 0, 0, 0.8);
+}
+
+.pb-flash {
+    background-color: #ffffff;
+    border-radius: 0px;
+}
+
+.pb-rec-badge {
+    background-color: rgba(232, 72, 60, 0.94);
+    color: #ffffff;
+    font-weight: 700;
+    font-size: 12px;
+    padding: 4px 11px;
+    border-radius: 9999px;
+    border: 1px solid rgba(255, 255, 255, 0.22);
+}
+
+/* Unified Dark Liquid Glass lower tray (seamless filmstrip + bottom controls) */
+.pb-lower-tray {
+    background-color: rgba(13, 15, 20, 0.86);
+    background-image: linear-gradient(to bottom, rgba(255, 255, 255, 0.05), rgba(255, 255, 255, 0.01));
+    border-top: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 0px 0px 30px 30px;
+}
+
+window.photo-booth-window.maximized .pb-lower-tray,
+window.photo-booth-window.fullscreen .pb-lower-tray {
+    border-radius: 0px;
+}
+
+.pb-filmstrip-box {
+    background-color: rgba(255, 255, 255, 0.03);
+    border-radius: 0px;
+    padding: 5px 4px 2px 4px;
+    margin: 0px;
+}
+
+button.pb-thumb-btn {
+    padding: 0px;
+    margin: 0px;
+    border-radius: 2px;
+    border: none;
+    background-color: #12141a;
+    min-width: 78px;
+    min-height: 48px;
+    box-shadow: none;
+    transition: opacity 120ms ease;
+}
+
+button.pb-thumb-btn:hover {
+    opacity: 0.88;
+}
+
+button.pb-thumb-btn.active {
+    box-shadow: inset 0 0 0 2px #ff453a;
+}
+
+.pb-thumb-btn picture {
+    border-radius: 2px;
+}
+
+.pb-bottom-bar {
+    background-color: transparent;
+    border: none;
+    border-radius: 0px 0px 30px 30px;
+    padding: 8px 18px 12px 18px;
+}
+
+window.photo-booth-window.maximized .pb-bottom-bar,
+window.photo-booth-window.fullscreen .pb-bottom-bar {
+    border-radius: 0px;
+}
+
+.pb-mode-pill {
+    background-color: rgba(255, 255, 255, 0.07);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 9px;
+    padding: 2px;
+}
+
+button.pb-mode-btn {
+    background: transparent;
+    color: rgba(255, 255, 255, 0.68);
+    border: none;
+    border-radius: 7px;
+    min-width: 30px;
+    min-height: 24px;
+    padding: 2px 6px;
+    margin: 0px;
+    box-shadow: none;
+    transition: background-color 150ms cubic-bezier(0.2, 0.9, 0.3, 1), color 150ms ease;
+}
+
+button.pb-mode-btn:hover {
+    color: #ffffff;
+    background-color: rgba(255, 255, 255, 0.09);
+}
+
+button.pb-mode-btn:checked {
+    background-color: rgba(255, 255, 255, 0.22);
+    color: #ffffff;
+}
+
+button.pb-shutter-btn {
+    background-image: linear-gradient(to bottom, #f25246, #dd3b30);
+    background-color: #e8483c;
+    color: #ffffff;
+    border-radius: 9999px;
+    min-width: 46px;
+    min-height: 46px;
+    padding: 0px;
+    margin: 0px;
+    border: 1px solid rgba(255, 255, 255, 0.20);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 3px 10px rgba(0, 0, 0, 0.42);
+    transition: transform 120ms cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+button.pb-shutter-btn:hover {
+    background-image: linear-gradient(to bottom, #ff5e52, #e84438);
+    transform: scale(1.04);
+}
+
+button.pb-shutter-btn:active {
+    background-image: linear-gradient(to bottom, #c93328, #b52a20);
+    transform: scale(0.94);
+}
+
+button.pb-shutter-btn.recording {
+    background-image: linear-gradient(to bottom, #ff3b30, #d1261c);
+    box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.80), 0 2px 10px rgba(0, 0, 0, 0.45);
+}
+
+togglebutton.pb-effects-btn,
+button.pb-effects-btn {
+    background-color: rgba(255, 255, 255, 0.09);
+    background-image: linear-gradient(to bottom, rgba(255, 255, 255, 0.07), rgba(255, 255, 255, 0.02));
+    color: rgba(255, 255, 255, 0.94);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 9999px;
+    padding: 3px 18px;
+    min-height: 26px;
+    font-weight: 500;
+    font-size: 12px;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10), 0 2px 6px rgba(0, 0, 0, 0.25);
+    transition: background-color 150ms ease;
+}
+
+togglebutton.pb-effects-btn:hover,
+button.pb-effects-btn:hover {
+    background-color: rgba(255, 255, 255, 0.18);
+}
+
+togglebutton.pb-effects-btn:checked {
+    background-color: #e8483c;
+    background-image: none;
+    border-color: rgba(255, 255, 255, 0.30);
+}
+
+button.pb-overlay-pill {
+    background-color: rgba(13, 15, 20, 0.78);
+    color: #ffffff;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 9999px;
+    padding: 6px 14px;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10);
+}
+
+button.pb-overlay-pill:hover {
+    background-color: rgba(30, 34, 44, 0.92);
+}
+"""
+
+
+class PhotoBoothWindow(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Photo Booth")
+        self.set_default_size(880, 620)
+        self.set_size_request(560, 420)
+        self.add_css_class("photo-booth-window")
+
+        self.mode = "photo"  # "burst", "photo", "video"
+        self.effect_id = "normal"
+        self.effects_open = False
+        self.effects_page = 0
+        self.filter_engine = FilterEngine()
+
+        self.pipeline = None
+        self.appsink = None
+        self.latest_raw_frame = None
+        self.recording = False
+        self.rec_frames = []
+        self.rec_start = 0.0
+        self.rec_fps = 24
+        self.viewing_path = None
+        self.busy_capture = False
+
+        self._build_ui()
+        self._bind_shortcuts()
+        self._load_existing_captures()
+        GLib.idle_add(self._start_camera)
+        self._render_tick_id = GLib.timeout_add(33, self._render_tick)
+
+    def _build_ui(self):
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.set_content(root)
+
+        header = Adw.HeaderBar()
+        header.add_css_class("pb-headerbar")
+        header.set_title_widget(Gtk.Label(label="Photo Booth"))
+        root.append(header)
+
+        self.stage_overlay = Gtk.Overlay()
+        self.stage_overlay.add_css_class("pb-stage")
+        self.stage_overlay.set_vexpand(True)
+        self.stage_overlay.set_hexpand(True)
+        root.append(self.stage_overlay)
+
+        self.stack = Gtk.Stack()
+        self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self.stack.set_transition_duration(160)
+        self.stage_overlay.set_child(self.stack)
+
+        # Live HD camera view (auto-adapts cleanly across resize, maximize, fullscreen)
+        self.cam_picture = Gtk.Picture()
+        self.cam_picture.set_content_fit(Gtk.ContentFit.COVER)
+        self.cam_picture.set_can_shrink(True)
+        self.cam_picture.set_hexpand(True)
+        self.cam_picture.set_vexpand(True)
+        dbl = Gtk.GestureClick()
+        dbl.connect("pressed", self._on_stage_double_click)
+        self.cam_picture.add_controller(dbl)
+        self.stack.add_named(self.cam_picture, "live")
+
+        # macOS Photo Booth 3x3 Live Effects Grid view
+        self._build_effects_grid_view()
+        self.stack.add_named(self.effects_container, "effects")
+
+        # Photo review view
+        self.review_picture = Gtk.Picture()
+        self.review_picture.set_content_fit(Gtk.ContentFit.CONTAIN)
+        self.review_picture.set_can_shrink(True)
+        self.review_picture.set_hexpand(True)
+        self.review_picture.set_vexpand(True)
+        self.stack.add_named(self.review_picture, "review")
+
+        # Status view
+        self.status_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.status_box.set_valign(Gtk.Align.CENTER)
+        self.status_box.set_halign(Gtk.Align.CENTER)
+        self.status_label = Gtk.Label(label="Starting HD Camera...")
+        self.status_label.set_wrap(True)
+        self.status_label.set_justify(Gtk.Justification.CENTER)
+        self.retry_btn = Gtk.Button(label="Retry Camera")
+        self.retry_btn.add_css_class("pb-overlay-pill")
+        self.retry_btn.connect("clicked", lambda *_: self._start_camera())
+        self.retry_btn.set_visible(False)
+        self.status_box.append(self.status_label)
+        self.status_box.append(self.retry_btn)
+        self.stack.add_named(self.status_box, "status")
+        self.stack.set_visible_child_name("status")
+
+        # Countdown overlay
+        self.countdown_label = Gtk.Label(label="")
+        self.countdown_label.add_css_class("pb-countdown")
+        self.countdown_label.set_valign(Gtk.Align.CENTER)
+        self.countdown_label.set_halign(Gtk.Align.CENTER)
+        self.countdown_label.set_visible(False)
+        self.stage_overlay.add_overlay(self.countdown_label)
+
+        # Recording badge
+        self.rec_badge = Gtk.Label(label="● 00:00")
+        self.rec_badge.add_css_class("pb-rec-badge")
+        self.rec_badge.set_valign(Gtk.Align.START)
+        self.rec_badge.set_halign(Gtk.Align.CENTER)
+        self.rec_badge.set_margin_top(12)
+        self.rec_badge.set_visible(False)
+        self.stage_overlay.add_overlay(self.rec_badge)
+
+        # Review actions
+        self.review_actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.review_actions.set_valign(Gtk.Align.START)
+        self.review_actions.set_halign(Gtk.Align.END)
+        self.review_actions.set_margin_top(12)
+        self.review_actions.set_margin_end(12)
+        self.review_actions.set_visible(False)
+
+        back_btn = Gtk.Button(label="Live Camera")
+        back_btn.add_css_class("pb-overlay-pill")
+        back_btn.connect("clicked", lambda *_: self._show_live())
+        del_btn = Gtk.Button(icon_name="user-trash-symbolic", tooltip_text="Delete")
+        del_btn.add_css_class("pb-overlay-pill")
+        del_btn.connect("clicked", lambda *_: self._delete_current_review())
+        self.review_actions.append(back_btn)
+        self.review_actions.append(del_btn)
+        self.stage_overlay.add_overlay(self.review_actions)
+
+        # Flash overlay
+        self.flash_box = Gtk.Box()
+        self.flash_box.add_css_class("pb-flash")
+        self.flash_box.set_opacity(0.0)
+        self.flash_box.set_can_target(False)
+        self.stage_overlay.add_overlay(self.flash_box)
+
+        # Unified Dark Liquid Glass lower tray
+        lower_tray = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        lower_tray.add_css_class("pb-lower-tray")
+        root.append(lower_tray)
+
+        # Filmstrip directly above the bottom bar
+        self.filmstrip_revealer = Gtk.Revealer()
+        self.filmstrip_revealer.set_transition_type(Gtk.RevealerTransitionType.SLIDE_UP)
+        self.filmstrip_revealer.set_reveal_child(False)
+        lower_tray.append(self.filmstrip_revealer)
+
+        film_wrap = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        film_wrap.add_css_class("pb-filmstrip-box")
+        self.filmstrip_revealer.set_child(film_wrap)
+
+        self.film_scroll = Gtk.ScrolledWindow()
+        self.film_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER)
+        self.film_scroll.set_hexpand(True)
+        self.film_scroll.set_min_content_height(52)
+        film_wrap.append(self.film_scroll)
+
+        self.filmstrip_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        self.filmstrip_box.set_halign(Gtk.Align.END)
+        self.film_scroll.set_child(self.filmstrip_box)
+
+        # Bottom Photo Booth toolbar
+        bottom = Gtk.CenterBox()
+        bottom.add_css_class("pb-bottom-bar")
+        lower_tray.append(bottom)
+
+        mode_pill = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        mode_pill.add_css_class("pb-mode-pill")
+        mode_pill.set_valign(Gtk.Align.CENTER)
+
+        self.btn_burst = Gtk.ToggleButton(icon_name="view-grid-symbolic", tooltip_text="4-Photo Burst")
+        self.btn_photo = Gtk.ToggleButton(icon_name="camera-photo-symbolic", tooltip_text="Take Photo")
+        self.btn_video = Gtk.ToggleButton(icon_name="camera-video-symbolic", tooltip_text="Record Video")
+        self.btn_photo.set_group(self.btn_burst)
+        self.btn_video.set_group(self.btn_burst)
+        self.btn_photo.set_active(True)
+
+        for btn, mode in ((self.btn_burst, "burst"), (self.btn_photo, "photo"), (self.btn_video, "video")):
+            btn.add_css_class("pb-mode-btn")
+            btn.set_size_request(30, 24)
+            btn.connect("toggled", self._on_mode_toggled, mode)
+            mode_pill.append(btn)
+
+        bottom.set_start_widget(mode_pill)
+
+        self.shutter_btn = Gtk.Button()
+        self.shutter_btn.add_css_class("pb-shutter-btn")
+        self.shutter_btn.set_size_request(46, 46)
+        self.shutter_btn.set_valign(Gtk.Align.CENTER)
+        self.shutter_btn.set_halign(Gtk.Align.CENTER)
+        self.shutter_icon = Gtk.Image.new_from_icon_name("camera-photo-symbolic")
+        self.shutter_icon.set_pixel_size(20)
+        self.shutter_btn.set_child(self.shutter_icon)
+        self.shutter_btn.connect("clicked", self._on_shutter_clicked)
+        bottom.set_center_widget(self.shutter_btn)
+
+        self.effects_btn = Gtk.ToggleButton(label="Effects")
+        self.effects_btn.add_css_class("pb-effects-btn")
+        self.effects_btn.set_valign(Gtk.Align.CENTER)
+        self.effects_btn.connect("toggled", self._on_effects_toggled)
+        bottom.set_end_widget(self.effects_btn)
+
+    def _bind_shortcuts(self):
+        ctrl = Gtk.EventControllerKey()
+        ctrl.connect("key-pressed", self._on_key_pressed)
+        self.add_controller(ctrl)
+
+    def _on_stage_double_click(self, _gesture, n_press, _x, _y):
+        if n_press == 2:
+            self._toggle_fullscreen()
+
+    def _toggle_fullscreen(self):
+        if self.is_fullscreen():
+            self.unfullscreen()
+        else:
+            self.fullscreen()
+
+    def _on_key_pressed(self, _ctrl, keyval, _keycode, _state):
+        if keyval == Gdk.KEY_F11:
+            self._toggle_fullscreen()
+            return True
+        if keyval == Gdk.KEY_Escape:
+            if self.is_fullscreen():
+                self.unfullscreen()
+                return True
+            if self.effects_open:
+                self.effects_btn.set_active(False)
+                return True
+            if self.viewing_path:
+                self._show_live()
+                return True
+        if keyval in (Gdk.KEY_space, Gdk.KEY_Return):
+            self._on_shutter_clicked(None)
+            return True
+        if keyval in (Gdk.KEY_Delete, Gdk.KEY_BackSpace) and self.viewing_path:
+            self._delete_current_review()
+            return True
+        if keyval in (Gdk.KEY_Left, Gdk.KEY_Right) and self.viewing_path:
+            self._step_review(-1 if keyval == Gdk.KEY_Left else 1)
+            return True
+        return False
+
+    def _step_review(self, delta):
+        items = [c for c in self._iter_filmstrip() if not getattr(c, "_media_path", "").endswith(".mp4")]
+        if not items:
+            return
+        cur_idx = next((i for i, c in enumerate(items) if c._media_path == self.viewing_path), -1)
+        if cur_idx == -1:
+            return
+        nxt = items[(cur_idx + delta) % len(items)]
+        self._on_thumb_clicked(nxt, nxt._media_path, nxt)
+
+    def _build_effects_grid_view(self):
+        self.effects_container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.effects_container.add_css_class("pb-effects-stage")
+
+        self.fx_grid = Gtk.Grid(column_spacing=8, row_spacing=8, column_homogeneous=True, row_homogeneous=True)
+        self.fx_grid.set_vexpand(True)
+        self.fx_grid.set_hexpand(True)
+        self.effects_container.append(self.fx_grid)
+
+        self.fx_tiles = []
+        for idx in range(9):
+            btn = Gtk.Button()
+            btn.add_css_class("pb-fx-card")
+            btn.set_hexpand(True)
+            btn.set_vexpand(True)
+
+            ov = Gtk.Overlay()
+            pic = Gtk.Picture()
+            pic.set_content_fit(Gtk.ContentFit.COVER)
+            pic.set_can_shrink(True)
+            ov.set_child(pic)
+
+            lbl = Gtk.Label(label="")
+            lbl.add_css_class("pb-fx-label")
+            lbl.set_valign(Gtk.Align.END)
+            lbl.set_halign(Gtk.Align.CENTER)
+            ov.add_overlay(lbl)
+
+            btn.set_child(ov)
+            btn.connect("clicked", self._on_fx_card_clicked, idx)
+            self.fx_grid.attach(btn, idx % 3, idx // 3, 1, 1)
+            self.fx_tiles.append((btn, pic, lbl))
+
+        pager = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        pager.add_css_class("pb-pager-row")
+        pager.set_halign(Gtk.Align.CENTER)
+
+        prev_btn = Gtk.Button(icon_name="go-previous-symbolic")
+        prev_btn.add_css_class("pb-pager-btn")
+        prev_btn.connect("clicked", lambda *_: self._set_effects_page((self.effects_page - 1) % len(EFFECT_PAGES)))
+        pager.append(prev_btn)
+
+        self.pager_dots = []
+        for p in range(len(EFFECT_PAGES)):
+            dot = Gtk.Button()
+            dot.add_css_class("pb-pager-dot")
+            dot.set_size_request(7, 7)
+            dot.set_valign(Gtk.Align.CENTER)
+            dot.set_halign(Gtk.Align.CENTER)
+            dot.connect("clicked", lambda _b, page=p: self._set_effects_page(page))
+            pager.append(dot)
+            self.pager_dots.append(dot)
+
+        next_btn = Gtk.Button(icon_name="go-next-symbolic")
+        next_btn.add_css_class("pb-pager-btn")
+        next_btn.connect("clicked", lambda *_: self._set_effects_page((self.effects_page + 1) % len(EFFECT_PAGES)))
+        pager.append(next_btn)
+
+        self.effects_container.append(pager)
+        self._set_effects_page(0)
+
+    def _set_effects_page(self, page):
+        self.effects_page = page
+        items = EFFECT_PAGES[page]
+        for idx, (btn, _pic, lbl) in enumerate(self.fx_tiles):
+            eid, name = items[idx]
+            lbl.set_text(name)
+            btn._eid = eid
+            if eid == self.effect_id:
+                btn.add_css_class("active")
+            else:
+                btn.remove_css_class("active")
+        for p, dot in enumerate(self.pager_dots):
+            if p == page:
+                dot.add_css_class("active")
+            else:
+                dot.remove_css_class("active")
+
+    def _on_effects_toggled(self, btn):
+        self.effects_open = btn.get_active()
+        if self.effects_open:
+            self.viewing_path = None
+            self.review_actions.set_visible(False)
+            self._set_effects_page(self.effects_page)
+            self.stack.set_visible_child_name("effects")
+        else:
+            self.stack.set_visible_child_name("live" if self.appsink else "status")
+
+    def _on_fx_card_clicked(self, btn, _idx):
+        self.effect_id = btn._eid
+        self.effects_btn.set_active(False)
+
+    def _on_mode_toggled(self, btn, mode):
+        if not btn.get_active():
+            return
+        self.mode = mode
+        if mode == "video":
+            self.shutter_icon.set_from_icon_name("media-record-symbolic")
+        elif mode == "burst":
+            self.shutter_icon.set_from_icon_name("view-grid-symbolic")
+        else:
+            self.shutter_icon.set_from_icon_name("camera-photo-symbolic")
+        if self.viewing_path or self.effects_open:
+            self.effects_btn.set_active(False)
+            self._show_live()
+
+    def _stop_camera(self):
+        if self.pipeline:
+            self.pipeline.set_state(Gst.State.NULL)
+            self.pipeline = None
+            self.appsink = None
+
+    def _start_camera(self, tier=0):
+        self._stop_camera()
+        self.retry_btn.set_visible(False)
+        # Tier 0: Full HD 1080p MJPEG sensor supersampled cleanly to crisp 1280x720 HD 16:9
+        # Tier 1: PipeWire default camera fallback
+        if tier == 0:
+            desc = (
+                "v4l2src device=/dev/video0 ! "
+                "image/jpeg,width=1920,height=1080,framerate=30/1 ! jpegdec ! "
+                "videoconvert ! videoflip method=horizontal-flip ! "
+                "videoscale method=lanczos ! video/x-raw,width=1280,height=720,format=RGB ! "
+                "appsink name=snap emit-signals=false max-buffers=1 drop=true"
+            )
+        else:
+            desc = (
+                "pipewiresrc ! videoconvert ! videoflip method=horizontal-flip ! "
+                "videoconvert ! video/x-raw,format=RGB ! "
+                "appsink name=snap emit-signals=false max-buffers=1 drop=true"
+            )
+        try:
+            self.pipeline = Gst.parse_launch(desc)
+            self.appsink = self.pipeline.get_by_name("snap")
+
+            bus = self.pipeline.get_bus()
+            bus.add_signal_watch()
+            bus.connect("message::error", self._on_gst_error, tier)
+
+            ret = self.pipeline.set_state(Gst.State.PLAYING)
+            if ret == Gst.StateChangeReturn.FAILURE:
+                raise RuntimeError("Failed to start camera pipeline")
+
+            self.stack.set_visible_child_name("effects" if self.effects_open else "live")
+        except Exception:
+            if tier == 0:
+                self._start_camera(tier=1)
+            else:
+                self.status_label.set_text(
+                    "Camera unavailable or in use by another app.\nClose other camera apps and check your privacy shutter."
+                )
+                self.retry_btn.set_visible(True)
+                self.stack.set_visible_child_name("status")
+        return False
+
+    def _on_gst_error(self, _bus, msg, tier):
+        err, _dbg = msg.parse_error()
+        if tier == 0:
+            GLib.idle_add(lambda: self._start_camera(tier=1))
+        else:
+            self._stop_camera()
+            self.status_label.set_text(
+                f"Camera unavailable: {err.message}\nClose other camera apps and check your Legion camera privacy switch."
+            )
+            self.retry_btn.set_visible(True)
+            self.stack.set_visible_child_name("status")
+
+    def _pull_raw_frame(self):
+        if not self.appsink:
+            return None
+        sample = self.appsink.emit("try-pull-sample", 0)
+        if not sample:
+            return None
+        caps = sample.get_caps()
+        s = caps.get_structure(0)
+        w, h = s.get_value("width"), s.get_value("height")
+        buf = sample.get_buffer()
+        ok, mapinfo = buf.map(Gst.MapFlags.READ)
+        if not ok:
+            return None
+        try:
+            return np.frombuffer(mapinfo.data, dtype=np.uint8).reshape((h, w, 3)).copy()
+        finally:
+            buf.unmap(mapinfo)
+
+    @staticmethod
+    def _to_texture(arr):
+        h, w, _ = arr.shape
+        return Gdk.MemoryTexture.new(
+            w, h, Gdk.MemoryFormat.R8G8B8, GLib.Bytes.new(arr.tobytes()), w * 3
+        )
+
+    def _render_tick(self):
+        raw = self._pull_raw_frame()
+        if raw is not None:
+            self.latest_raw_frame = raw
+        elif self.latest_raw_frame is None:
+            return True
+
+        frame = self.latest_raw_frame
+        if self.effects_open:
+            step = 4 if frame.shape[1] >= 1200 else 3
+            small = np.ascontiguousarray(frame[::step, ::step])
+            items = EFFECT_PAGES[self.effects_page]
+            for idx, (_btn, pic, _lbl) in enumerate(self.fx_tiles):
+                eid, _ = items[idx]
+                fx_small = self.filter_engine.apply(small, eid)
+                pic.set_paintable(self._to_texture(fx_small))
+        elif not self.viewing_path:
+            filtered = self.filter_engine.apply(frame, self.effect_id)
+            self.cam_picture.set_paintable(self._to_texture(filtered))
+            if self.recording:
+                self.rec_frames.append(filtered)
+                elapsed = int(time.monotonic() - self.rec_start)
+                self.rec_badge.set_text(f"● {elapsed // 60:02d}:{elapsed % 60:02d}")
+        return True
+
+    def _get_filtered_frame(self):
+        raw = self._pull_raw_frame()
+        if raw is None:
+            raw = self.latest_raw_frame
+        if raw is None:
+            return None
+        return self.filter_engine.apply(raw, self.effect_id)
+
+    def _trigger_flash(self):
+        self.flash_box.set_opacity(0.85)
+        steps = [0.7, 0.5, 0.3, 0.15, 0.0]
+        def step(idx=0):
+            if idx >= len(steps):
+                return False
+            self.flash_box.set_opacity(steps[idx])
+            GLib.timeout_add(32, step, idx + 1)
+            return False
+        GLib.timeout_add(45, step, 0)
+
+    def _play_shutter_sound(self):
+        for snd in (
+            "/usr/share/sounds/freedesktop/stereo/camera-shutter.oga",
+            "/usr/share/sounds/Yaru/stereo/camera-shutter.oga",
+        ):
+            if os.path.exists(snd):
+                subprocess.Popen(["pw-play", snd], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                break
+
+    def _on_shutter_clicked(self, _btn):
+        if self.effects_open:
+            self.effects_btn.set_active(False)
+            return
+        if self.viewing_path:
+            self._show_live()
+            return
+        if self.recording:
+            self._stop_video_recording()
+            return
+        if self.busy_capture:
+            return
+
+        if self.mode == "video":
+            self._start_video_recording()
+        elif self.mode == "burst":
+            self._run_countdown(lambda: self._capture_burst())
+        else:
+            self._run_countdown(lambda: self._capture_single_photo())
+
+    def _run_countdown(self, callback):
+        self.busy_capture = True
+        seq = ["3", "2", "1"]
+        self.countdown_label.set_visible(True)
+        def tick(i=0):
+            if i < len(seq):
+                self.countdown_label.set_text(seq[i])
+                GLib.timeout_add(650, tick, i + 1)
+            else:
+                self.countdown_label.set_visible(False)
+                callback()
+            return False
+        tick(0)
+
+    def _capture_single_photo(self):
+        arr = self._get_filtered_frame()
+        if arr is not None:
+            self._trigger_flash()
+            self._play_shutter_sound()
+            ts = datetime.now().strftime("Photo_%Y-%m-%d_%H-%M-%S.png")
+            out = os.path.join(SAVE_DIR, ts)
+            Image.fromarray(arr).save(out)
+            self._prepend_thumbnail(out)
+        self.busy_capture = False
+
+    def _capture_burst(self):
+        frames = []
+        def snap_next(count=0):
+            arr = self._get_filtered_frame()
+            if arr is not None:
+                self._trigger_flash()
+                self._play_shutter_sound()
+                frames.append(Image.fromarray(arr))
+            if count + 1 < 4:
+                GLib.timeout_add(550, snap_next, count + 1)
+            else:
+                if len(frames) == 4:
+                    w, h = frames[0].size
+                    cw, ch = w // 2, h // 2
+                    grid = Image.new("RGB", (cw * 2 + 12, ch * 2 + 12), (13, 15, 20))
+                    coords = [(4, 4), (cw + 8, 4), (4, ch + 8), (cw + 8, ch + 8)]
+                    for im, (x, y) in zip(frames, coords):
+                        grid.paste(im.resize((cw, ch), Image.Resampling.LANCZOS), (x, y))
+                    ts = datetime.now().strftime("Burst_%Y-%m-%d_%H-%M-%S.png")
+                    out = os.path.join(SAVE_DIR, ts)
+                    grid.save(out)
+                    self._prepend_thumbnail(out)
+                self.busy_capture = False
+            return False
+        snap_next(0)
+
+    def _start_video_recording(self):
+        self.recording = True
+        self.rec_frames = []
+        self.rec_start = time.monotonic()
+        self.shutter_btn.add_css_class("recording")
+        self.shutter_icon.set_from_icon_name("media-playback-stop-symbolic")
+        self.rec_badge.set_visible(True)
+
+    def _stop_video_recording(self):
+        self.recording = False
+        self.shutter_btn.remove_css_class("recording")
+        self.shutter_icon.set_from_icon_name("media-record-symbolic")
+        self.rec_badge.set_visible(False)
+
+        frames = self.rec_frames
+        self.rec_frames = []
+        if not frames:
+            return
+
+        h, w, _ = frames[0].shape
+        ts = datetime.now().strftime("Movie_%Y-%m-%d_%H-%M-%S.mp4")
+        out = os.path.join(SAVE_DIR, ts)
+        thumb = os.path.join(SAVE_DIR, f".thumb_{ts}.png")
+        Image.fromarray(frames[0]).save(thumb)
+
+        def encode_worker():
+            try:
+                pipe = Gst.parse_launch(
+                    f"appsrc name=src caps=video/x-raw,format=RGB,width={w},height={h},framerate={self.rec_fps}/1 ! "
+                    f"videoconvert ! x264enc tune=zerolatency speed-preset=veryfast ! mp4mux ! filesink location=\"{out}\""
+                )
+                src = pipe.get_by_name("src")
+                pipe.set_state(Gst.State.PLAYING)
+                dur = Gst.SECOND // self.rec_fps
+                for idx, arr in enumerate(frames):
+                    data = arr.tobytes()
+                    buf = Gst.Buffer.new_allocate(None, len(data), None)
+                    buf.fill(0, data)
+                    buf.pts = idx * dur
+                    buf.duration = dur
+                    src.emit("push-buffer", buf)
+                src.emit("end-of-stream")
+                bus = pipe.get_bus()
+                bus.timed_pop_filtered(10 * Gst.SECOND, Gst.MessageType.EOS | Gst.MessageType.ERROR)
+                pipe.set_state(Gst.State.NULL)
+                GLib.idle_add(lambda: self._prepend_thumbnail(out, thumb))
+            except Exception:
+                pass
+
+        threading.Thread(target=encode_worker, daemon=True).start()
+
+    def _load_existing_captures(self):
+        files = sorted(
+            glob.glob(os.path.join(SAVE_DIR, "Photo_*.png"))
+            + glob.glob(os.path.join(SAVE_DIR, "Burst_*.png"))
+            + glob.glob(os.path.join(SAVE_DIR, "Movie_*.mp4")),
+            key=os.path.getmtime,
+        )[-16:]
+        for path in files:
+            thumb = None
+            if path.endswith(".mp4"):
+                cand = os.path.join(SAVE_DIR, f".thumb_{os.path.basename(path)}.png")
+                if os.path.exists(cand):
+                    thumb = cand
+            self._prepend_thumbnail(path, thumb)
+
+    def _scroll_filmstrip_end(self):
+        adj = self.film_scroll.get_hadjustment()
+        if adj:
+            adj.set_value(adj.get_upper())
+        return False
+
+    def _prepend_thumbnail(self, path, thumb_path=None):
+        img_src = thumb_path or path
+        if not os.path.exists(img_src):
+            return
+        btn = Gtk.Button()
+        btn.add_css_class("pb-thumb-btn")
+        btn._media_path = path
+        btn._thumb_path = thumb_path
+
+        ov = Gtk.Overlay()
+        pix = GdkPixbuf.Pixbuf.new_from_file_at_scale(img_src, 78, 48, False)
+        tex = Gdk.Texture.new_for_pixbuf(pix)
+        pic = Gtk.Picture.new_for_paintable(tex)
+        pic.set_content_fit(Gtk.ContentFit.COVER)
+        pic.set_size_request(78, 48)
+        ov.set_child(pic)
+
+        if path.endswith(".mp4"):
+            badge = Gtk.Image.new_from_icon_name("media-playback-start-symbolic")
+            badge.set_halign(Gtk.Align.CENTER)
+            badge.set_valign(Gtk.Align.CENTER)
+            ov.add_overlay(badge)
+
+        btn.set_child(ov)
+        btn.connect("clicked", self._on_thumb_clicked, path, btn)
+        self.filmstrip_box.append(btn)
+        self.filmstrip_revealer.set_reveal_child(True)
+        GLib.idle_add(self._scroll_filmstrip_end)
+
+    def _on_thumb_clicked(self, _btn, path, thumb_btn):
+        if path.endswith(".mp4"):
+            Gio.AppInfo.launch_default_for_uri(f"file://{path}", None)
+            return
+        if self.effects_open:
+            self.effects_btn.set_active(False)
+        self.viewing_path = path
+        for child in list(self._iter_filmstrip()):
+            child.remove_css_class("active")
+        thumb_btn.add_css_class("active")
+        tex = Gdk.Texture.new_from_filename(path)
+        self.review_picture.set_paintable(tex)
+        self.review_actions.set_visible(True)
+        self.stack.set_visible_child_name("review")
+
+    def _iter_filmstrip(self):
+        c = self.filmstrip_box.get_first_child()
+        while c:
+            yield c
+            c = c.get_next_sibling()
+
+    def _show_live(self):
+        self.viewing_path = None
+        for child in list(self._iter_filmstrip()):
+            child.remove_css_class("active")
+        self.review_actions.set_visible(False)
+        self.stack.set_visible_child_name("live")
+
+    def _delete_current_review(self):
+        target = self.viewing_path
+        if not target:
+            return
+        for child in list(self._iter_filmstrip()):
+            if getattr(child, "_media_path", None) == target:
+                thumb = getattr(child, "_thumb_path", None)
+                self.filmstrip_box.remove(child)
+                if thumb:
+                    try:
+                        os.remove(thumb)
+                    except OSError:
+                        pass
+                break
+        try:
+            os.remove(target)
+        except OSError:
+            pass
+        if not self.filmstrip_box.get_first_child():
+            self.filmstrip_revealer.set_reveal_child(False)
+        self._show_live()
+
+    def do_close_request(self):
+        if self._render_tick_id:
+            GLib.source_remove(self._render_tick_id)
+            self._render_tick_id = None
+        self._stop_camera()
+        return False
+
+
+class PhotoBoothApp(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id="io.github.maahir.PhotoBooth")
+
+    def do_activate(self):
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CUSTOM_CSS.encode("utf-8"))
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1
+        )
+        win = self.props.active_window
+        if not win:
+            win = PhotoBoothWindow(self)
+        win.present()
+
+
+if __name__ == "__main__":
+    app = PhotoBoothApp()
+    sys.exit(app.run(sys.argv))

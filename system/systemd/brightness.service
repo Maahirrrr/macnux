@@ -1,0 +1,9 @@
+[Unit]
+Description=Restore brightness on boot
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/brightnessctl set 50%
+
+[Install]
+WantedBy=multi-user.target

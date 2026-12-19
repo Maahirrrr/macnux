@@ -1,0 +1,6 @@
+[soe][Limiter#0]
+gainBoost=false
+lookahead=4
+oversampling=2
+release=20
+threshold=-1

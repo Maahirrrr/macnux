@@ -1,0 +1,17 @@
+# Core desktop, UI, audio, and photo-booth runtime dependencies (Ubuntu / Debian GNOME)
+gnome-shell-extensions
+gnome-shell-extension-manager
+gnome-tweaks
+gnome-sushi
+easyeffects
+lsp-plugins-lv2
+brightnessctl
+python3-gi
+python3-numpy
+python3-pil
+gstreamer1.0-plugins-good
+gstreamer1.0-plugins-bad
+gstreamer1.0-pipewire
+gir1.2-gstreamer-1.0
+sassc
+curl

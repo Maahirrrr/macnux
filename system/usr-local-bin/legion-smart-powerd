@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+"""
+Lenovo Legion Smart Thermal & Workload Power Engine (Vantage-grade Blue/White/Red)
+- RED   (performance) : AC only, during gaming, heavy RTX 4070 load, or sustained heavy CPU workload
+- WHITE (balanced)    : Default smooth 165Hz everyday mode (AC & active Battery)
+- BLUE  (low-power)   : Battery <=25%, sustained idle on Battery, or sustained overheat cool-down
+"""
+import glob
+import os
+import subprocess
+import time
+
+MODE_FILE = "/etc/legion-power-mode"
+NV_RUNTIME_STATUS = "/sys/bus/pci/devices/0000:01:00.0/power/runtime_status"
+HEAVY_PROCS = {
+    "cs2", "hl2_linux", "wine64-preloader", "gamescope", "gamemoded",
+    "blender", "HandBrakeCLI", "obs", "ffmpeg",
+}
+
+
+def read_int(path, default=0):
+    try:
+        with open(path, "r") as f:
+            return int(f.read().strip())
+    except Exception:
+        return default
+
+
+def read_str(path, default=""):
+    try:
+        with open(path, "r") as f:
+            return f.read().strip()
+    except Exception:
+        return default
+
+
+def write_val(path, val):
+    try:
+        with open(path, "w") as f:
+            f.write(val)
+    except Exception:
+        pass
+
+
+def get_cpu_times():
+    with open("/proc/stat", "r") as f:
+        parts = f.readline().split()[1:]
+    vals = [int(x) for x in parts[:8]]
+    return vals[3] + vals[4], sum(vals)
+
+
+def get_ac_online():
+    for p in glob.glob("/sys/class/power_supply/AC*/online") + glob.glob("/sys/class/power_supply/ADP*/online"):
+        v = read_str(p)
+        if v in ("0", "1"):
+            return v == "1"
+    return True
+
+
+def get_bat_capacity():
+    for p in glob.glob("/sys/class/power_supply/BAT*/capacity"):
+        v = read_int(p, -1)
+        if v >= 0:
+            return v
+    return 100
+
+
+def has_heavy_process():
+    try:
+        for entry in os.scandir("/proc"):
+            if entry.name.isdigit():
+                try:
+                    with open(f"/proc/{entry.name}/comm", "r") as f:
+                        if f.read().strip() in HEAVY_PROCS:
+                            return True
+                except Exception:
+                    continue
+    except Exception:
+        pass
+    return False
+
+
+def nvidia_busy():
+    if read_str(NV_RUNTIME_STATUS) != "active":
+        return False
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],
+            timeout=1.5,
+            stderr=subprocess.DEVNULL,
+        ).decode().strip()
+        return any(int(line.strip()) >= 15 for line in out.splitlines() if line.strip().isdigit())
+    except Exception:
+        return False
+
+
+def set_state(prof, gov, epp, gpu_min, cpu_min, boost="1"):
+    if read_str("/sys/firmware/acpi/platform_profile") != prof:
+        write_val("/sys/firmware/acpi/platform_profile", prof)
+    if read_str("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor") != gov:
+        for g in glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor"):
+            write_val(g, gov)
+    if read_str("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference") != epp:
+        for e in glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference"):
+            write_val(e, epp)
+    if read_str("/sys/devices/system/cpu/intel_pstate/hwp_dynamic_boost") != boost:
+        write_val("/sys/devices/system/cpu/intel_pstate/hwp_dynamic_boost", boost)
+    if read_str("/sys/devices/system/cpu/intel_pstate/min_perf_pct") != cpu_min:
+        write_val("/sys/devices/system/cpu/intel_pstate/min_perf_pct", cpu_min)
+    for drm_min in glob.glob("/sys/class/drm/card*/gt_min_freq_mhz"):
+        if read_str(drm_min) != gpu_min:
+            write_val(drm_min, gpu_min)
+
+
+if not os.path.exists(MODE_FILE):
+    write_val(MODE_FILE, "auto\n")
+
+prev_idle, prev_total = get_cpu_times()
+ewma_temp = read_int("/sys/class/thermal/thermal_zone9/temp", 50000) / 1000.0
+cooling = False
+cooling_until = 0.0
+perf_active = False
+perf_until = 0.0
+hot_streak = 0
+heavy_streak = 0
+calm_streak = 0
+bat_idle_streak = 0
+bat_quiet = False
+
+while True:
+    time.sleep(3)
+    if read_str(MODE_FILE, "auto") != "auto":
+        prev_idle, prev_total = get_cpu_times()
+        continue
+
+    idle, total = get_cpu_times()
+    d_idle = idle - prev_idle
+    d_total = max(1, total - prev_total)
+    cpu_pct = 100.0 * (1.0 - (d_idle / d_total))
+    prev_idle, prev_total = idle, total
+
+    pkg_c = read_int("/sys/class/thermal/thermal_zone9/temp", 50000) / 1000.0
+    tcpu_c = read_int("/sys/class/thermal/thermal_zone7/temp", 50000) / 1000.0
+    skin_c = max(
+        read_int("/sys/class/thermal/thermal_zone4/temp", 40000) / 1000.0,
+        read_int("/sys/class/thermal/thermal_zone5/temp", 40000) / 1000.0,
+        read_int("/sys/class/thermal/thermal_zone6/temp", 40000) / 1000.0,
+    )
+    ewma_temp = 0.35 * pkg_c + 0.65 * ewma_temp
+
+    ac = get_ac_online()
+    bat_pct = get_bat_capacity()
+    now = time.monotonic()
+
+    # Thermal cool-down hysteresis (prevents Blue <-> White bouncing on brief spikes)
+    if not cooling:
+        if (ewma_temp >= 88.0 and tcpu_c >= 90.0) or skin_c >= 68.0:
+            hot_streak += 1
+            if hot_streak >= 4:
+                cooling = True
+                cooling_until = now + 45.0
+                hot_streak = 0
+        else:
+            hot_streak = 0
+    else:
+        if now >= cooling_until and ewma_temp <= 76.0 and tcpu_c <= 78.0 and skin_c <= 61.0:
+            cooling = False
+
+    if cooling:
+        perf_active = False
+        boost = "0" if tcpu_c >= 95.0 else "1"
+        set_state("low-power", "powersave", "power", gpu_min="300", cpu_min="10", boost=boost)
+        continue
+
+    if ac:
+        bat_quiet = False
+        bat_idle_streak = 0
+        heavy_now = has_heavy_process() or nvidia_busy()
+        if heavy_now or cpu_pct >= 55.0:
+            heavy_streak += 1
+            calm_streak = 0
+        elif cpu_pct < 25.0:
+            calm_streak += 1
+            heavy_streak = 0
+        else:
+            heavy_streak = 0
+            calm_streak = 0
+
+        if not perf_active and (heavy_now or heavy_streak >= 3):
+            perf_active = True
+            perf_until = now + 20.0
+        elif perf_active and not heavy_now and now >= perf_until and calm_streak >= 3:
+            perf_active = False
+
+        if perf_active:
+            epp = "balance_performance" if tcpu_c >= 94.0 else "performance"
+            set_state("performance", "powersave", epp, gpu_min="700", cpu_min="30", boost="1")
+        else:
+            set_state("balanced", "powersave", "balance_performance", gpu_min="300", cpu_min="20", boost="1")
+    else:
+        perf_active = False
+        if bat_pct <= 25:
+            bat_quiet = True
+        else:
+            if cpu_pct < 12.0:
+                bat_idle_streak += 1
+                if bat_idle_streak >= 15:  # ~45s true idle -> Quiet Blue
+                    bat_quiet = True
+            elif cpu_pct >= 22.0:
+                bat_idle_streak = 0
+                bat_quiet = False
+
+        if bat_quiet:
+            set_state("low-power", "powersave", "balance_power", gpu_min="300", cpu_min="10", boost="1")
+        else:
+            set_state("balanced", "powersave", "balance_performance", gpu_min="300", cpu_min="12", boost="1")

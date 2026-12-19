@@ -1,0 +1,14 @@
+[Unit]
+Description=Preload Desktop Theme, Extensions, Fonts, and Icons Before Login
+DefaultDependencies=no
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Nice=5
+IOSchedulingClass=best-effort
+IOSchedulingPriority=2
+ExecStart=/usr/bin/python3 %h/.local/bin/prewarm-desktop-assets
+
+[Install]
+WantedBy=default.target

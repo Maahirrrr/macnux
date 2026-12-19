@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily System Maintenance and Health Check
+After=graphical-session.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/daily-maintenance-check.sh
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,8 @@
+{
+  "uuid": "lockscreen-glass-clock@maahir",
+  "name": "Lock Screen Liquid Glass Clock",
+  "description": "Styles the GNOME Lock Screen clock as a clear macOS Liquid Glass watch card in EB Garamond serif.",
+  "shell-version": ["50"],
+  "session-modes": ["user", "unlock-dialog"],
+  "version": 1
+}

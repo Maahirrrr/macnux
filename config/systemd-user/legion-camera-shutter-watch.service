@@ -1,0 +1,13 @@
+[Unit]
+Description=Lenovo Legion Camera Privacy Shutter Watcher for Isle
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/legion-camera-shutter-watch
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

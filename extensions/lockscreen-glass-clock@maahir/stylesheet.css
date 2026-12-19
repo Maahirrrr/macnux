@@ -1,0 +1,37 @@
+/* macOS Tahoe Lock Screen: Top-positioned Date + Clear Liquid Glass EB Garamond Clock */
+.unlock-dialog-clock {
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    padding: 52px 24px 16px 24px;
+    spacing: 4px;
+}
+
+.unlock-dialog-clock .unlock-dialog-clock-date {
+    font-family: "SF Pro Display", "Inter", system-ui, sans-serif !important;
+    font-size: 16pt !important;
+    font-weight: 600 !important;
+    color: rgba(255, 255, 255, 0.86) !important;
+    letter-spacing: 0.3px;
+    text-shadow: 0 2px 12px rgba(0, 0, 0, 0.28);
+}
+
+.unlock-dialog-clock .unlock-dialog-clock-time {
+    font-family: "EB Garamond", "Noto Serif Display", Georgia, serif !important;
+    font-size: 112pt !important;
+    font-weight: 500 !important;
+    letter-spacing: -1.5px;
+    color: rgba(255, 255, 255, 0.58) !important;
+    text-shadow: 0 4px 28px rgba(0, 0, 0, 0.22);
+    font-feature-settings: "tnum";
+}
+
+.unlock-dialog-clock .unlock-dialog-clock-hint {
+    margin-top: 18px;
+    padding: 6px 16px;
+    border-radius: 999px;
+    background-color: rgba(255, 255, 255, 0.10);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    color: rgba(255, 255, 255, 0.78) !important;
+    font-size: 10.5pt;
+}

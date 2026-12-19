@@ -1,0 +1,11 @@
+[Unit]
+Description=Turn off Bluetooth on startup
+After=gnome-session.target default.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/turn-off-bluetooth.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=default.target
