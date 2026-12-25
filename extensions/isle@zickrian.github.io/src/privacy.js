@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 zickrian
 
-// Mic, camera (from isled), screen sharing and recording; all event driven.
-// Mic streams that only meter input (sound settings) are ignored, as GNOME does, and so are those that record
-// a speaker's sound rather than a microphone (an app's equaliser or visualizer).
-
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
@@ -49,18 +45,6 @@ export class PrivacyMonitor extends Signals.EventEmitter {
             if (key === 'system')
                 this._syncCamera();
         });
-        this._cameraSub = Gio.DBus.session.signal_subscribe(
-            null,
-            'io.github.zickrian.isle.CameraShutter',
-            'InUseChanged',
-            '/io/github/zickrian/isle/CameraShutter',
-            null,
-            Gio.DBusSignalFlags.NONE,
-            (_conn, _sender, _path, _iface, _signal, params) => {
-                const [inUse] = params.deep_unpack();
-                this._set('camera', Boolean(inUse));
-            },
-        );
 
         this._screenshotUI = Main.screenshotUI;
         this._recordingId = this._screenshotUI.connect('notify::screencast-in-progress',
@@ -149,18 +133,17 @@ export class PrivacyMonitor extends Signals.EventEmitter {
         }
     }
 
-    /** Real camera usage (excluding control-only privacy shutter watcher when present). */
+    /** The camera as isled sees it, ignoring legion-camera-shutter-watch's own fd. */
     _syncCamera() {
-        const path = `${GLib.get_user_runtime_dir()}/legion-camera-in-use`;
         try {
+            const path = GLib.build_filenamev([GLib.get_user_runtime_dir(), 'legion-camera-in-use']);
             const [ok, bytes] = GLib.file_get_contents(path);
             if (ok) {
-                const text = new TextDecoder().decode(bytes).trim();
-                this._set('camera', text === '1');
+                this._set('camera', new TextDecoder().decode(bytes).trim() === '1');
                 return;
             }
         } catch {
-            // Fall back to isled if the shutter watcher state file does not exist.
+            // Fall back to isled's reported camera state when watcher file is absent.
         }
         this._set('camera', Boolean(this._daemon.state.system?.camera_in_use));
     }
@@ -230,8 +213,6 @@ export class PrivacyMonitor extends Signals.EventEmitter {
         this._cancellable.cancel();
         this._mixerIds.forEach(id => this._mixer.disconnect(id));
         this._daemon.disconnect(this._daemonId);
-        if (this._cameraSub)
-            Gio.DBus.session.signal_unsubscribe(this._cameraSub);
         this._screenshotUI.disconnect(this._recordingId);
         if (this._remoteId)
             this._remote.disconnect(this._remoteId);
