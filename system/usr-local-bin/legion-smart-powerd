@@ -65,6 +65,23 @@ def get_bat_capacity():
     return 100
 
 
+def has_steam_game():
+    """Detect any running Steam game (native Linux or Proton) via reaper SteamLaunch."""
+    try:
+        for entry in os.scandir("/proc"):
+            if entry.name.isdigit():
+                try:
+                    with open(f"/proc/{entry.name}/cmdline", "rb") as f:
+                        cmd = f.read()
+                    if b"/reaper\x00SteamLaunch\x00AppId=" in cmd:
+                        return True
+                except Exception:
+                    continue
+    except Exception:
+        pass
+    return False
+
+
 def has_heavy_process():
     try:
         for entry in os.scandir("/proc"):
@@ -151,6 +168,21 @@ while True:
     ac = get_ac_online()
     bat_pct = get_bat_capacity()
     now = time.monotonic()
+    steam_game = ac and has_steam_game()
+
+    # Keep Legion fans and power in Performance (RED) while a Steam game is running on AC.
+    # Only drop out for true emergency overheating (sustained TCPU >= 97 C).
+    if steam_game and tcpu_c < 97.0:
+        cooling = False
+        hot_streak = 0
+        bat_quiet = False
+        bat_idle_streak = 0
+        perf_active = True
+        perf_until = now + 20.0
+        calm_streak = 0
+        epp = "balance_performance" if tcpu_c >= 93.0 else "performance"
+        set_state("performance", "powersave", epp, gpu_min="700", cpu_min="30", boost="1")
+        continue
 
     # Thermal cool-down hysteresis (prevents Blue <-> White bouncing on brief spikes)
     if not cooling:
